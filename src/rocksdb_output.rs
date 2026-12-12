@@ -1,7 +1,7 @@
 //! シフトパス木の RocksDB 永続化。
 //!
 //! - `nodes` CF:  key = node_id (u64 big-endian)
-//!                value = `{"parent_depth":..,"parent_node_id":..,"shift":..,"score":..}` (JSON)
+//!   value = `{"parent_depth":..,"parent_node_id":..,"shift":..,"score":..}` (JSON)
 //! - `node_index` CF: (parent_node_id, shift) -> node_id (重複ノード検出用の補助インデックス)
 //! - `target_paths` CF: (depth, target_shifts JSON) -> target_count
 //! - `meta` CF: 設定ハッシュ
@@ -12,7 +12,7 @@
 
 use rocksdb::{ColumnFamilyDescriptor, Direction, IteratorMode, Options, WriteBatch, DB};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -254,11 +254,9 @@ impl ShardStore {
         self.load_leaf_paths(self.depth, None, Some(max_count))
     }
 
-    /*
-    pub fn load_full_depth_paths(&self, depth: usize) -> Result<Vec<Vec<usize>>, String> {
+    pub fn load_depth_paths(&self, depth: usize) -> Result<Vec<Vec<usize>>, String> {
         self.load_leaf_paths(depth, None, None)
     }
-    */
 
     pub fn load_viable_depth_paths(
         &self,
@@ -297,10 +295,10 @@ impl ShardStore {
             for (path, parent_id) in paths.iter_mut().zip(parent_ids.iter_mut()) {
                 let node_id =
                     parent_id.ok_or_else(|| format!("depth {depth} の親ノードが欠けています"))?;
-                if !cache.contains_key(&node_id) {
+                if let Entry::Vacant(entry) = cache.entry(node_id) {
                     let record = read_node(&self.db, node_id)?
                         .ok_or_else(|| format!("node_id {node_id} がありません"))?;
-                    cache.insert(node_id, record);
+                    entry.insert(record);
                 }
                 let record = &cache[&node_id];
                 path.push(record.shift);
@@ -428,6 +426,10 @@ impl ShiftPathStore {
 
     pub fn load_result_paths(&self, max_count: usize) -> Result<Vec<Vec<usize>>, String> {
         self.load_paths(|shard| shard.load_result_paths(max_count))
+    }
+
+    pub fn load_depth_paths(&self, depth: usize) -> Result<Vec<Vec<usize>>, String> {
+        self.load_paths(|shard| shard.load_depth_paths(depth))
     }
 
     pub fn load_viable_depth_paths(
@@ -699,6 +701,10 @@ mod tests {
 
         assert_eq!(
             store.load_leaf_paths(2, None, None).unwrap(),
+            vec![vec![1, 2], vec![1, 3]]
+        );
+        assert_eq!(
+            store.load_depth_paths(2).unwrap(),
             vec![vec![1, 2], vec![1, 3]]
         );
         assert_eq!(store.load_result_paths(11).unwrap(), vec![vec![1, 3]]);

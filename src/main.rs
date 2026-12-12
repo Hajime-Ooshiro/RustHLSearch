@@ -157,6 +157,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .exists()
         .then_some(checkpoint_path.as_path());
     state.set_shift_path_store(&shift_path, cli.depth, resume_path.is_none())?;
+    let stored_depth_paths = state.load_stored_depth_paths(cli.depth)?;
+    if !stored_depth_paths.is_empty() {
+        info!(
+            "DBに保存済みの depth={} のパスを{}件検出しました。先頭{}件を表示します",
+            cli.depth,
+            stored_depth_paths.len(),
+            stored_depth_paths.len().min(30)
+        );
+        for path in stored_depth_paths.iter().take(30) {
+            info!("DB保存パス: {:?}", path);
+        }
+    }
 
     let completed = match cli.mode {
         SearchMode::Sequential => state.search_with_checkpoint_interruptible(

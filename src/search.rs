@@ -350,6 +350,19 @@ impl State {
         Ok((!paths.is_empty()).then_some(paths))
     }
 
+    pub fn load_stored_depth_paths(
+        &self,
+        depth: usize,
+    ) -> Result<Vec<Vec<usize>>, Box<dyn std::error::Error>> {
+        let Some(store) = self.shift_path_store.as_ref() else {
+            return Ok(Vec::new());
+        };
+        store
+            .load_depth_paths(depth)
+            .map_err(std::io::Error::other)
+            .map_err(Into::into)
+    }
+
     fn aggregate_leaf_result(&mut self, score: usize, key: &[usize]) -> Result<(), String> {
         if score < self.target {
             // info!(

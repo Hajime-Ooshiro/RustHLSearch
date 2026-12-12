@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-const CHECKPOINT_FILENAME: &str = "checkpoint.sqlite";
+const CHECKPOINT_FILENAME: &str = "checkpoint.json";
 const COLS: usize = 3159;
 
 #[derive(Serialize)]
@@ -150,7 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if legacy_backup_path.exists() {
                 std::fs::remove_file(&legacy_backup_path)?;
             }
-            info!("旧形式のチェックポイントを SQLite に移行しました");
+            info!("旧形式のチェックポイントを JSON に移行しました");
         }
     }
     let resume_path = checkpoint_path

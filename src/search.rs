@@ -3,7 +3,6 @@ use crate::rocksdb_output::ShiftPathStore;
 use indicatif::{HumanCount, ProgressBar};
 use log::{debug, info};
 use rayon::prelude::*;
-use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -651,41 +650,27 @@ impl State {
                 fs::create_dir_all(parent)?;
             }
         }
-        let payload = serde_json::to_string(checkpoint)?;
-        let mut connection = Connection::open(path)?;
-        let transaction = connection.transaction()?;
-        transaction.execute(
-            "CREATE TABLE IF NOT EXISTS checkpoint (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                payload TEXT NOT NULL
-            )",
-            [],
-        )?;
-        transaction.execute(
-            "INSERT INTO checkpoint (id, payload) VALUES (1, ?1)
-             ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
-            params![payload],
-        )?;
-        transaction.commit()?;
+        let mut temp_path = path.as_os_str().to_os_string();
+        temp_path.push(".tmp");
+        let temp_path = std::path::PathBuf::from(temp_path);
+        let file = fs::File::create(&temp_path)?;
+        serde_json::to_writer_pretty(&file, checkpoint)?;
+        file.sync_all()?;
+        fs::rename(&temp_path, path)?;
         Ok(())
     }
 
     pub fn migrate_legacy_checkpoint(
         &self,
         legacy_path: &Path,
-        sqlite_path: &Path,
+        json_path: &Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let checkpoint: Checkpoint = serde_json::from_reader(fs::File::open(legacy_path)?)?;
-        self.write_checkpoint_file(sqlite_path, &checkpoint)
+        self.write_checkpoint_file(json_path, &checkpoint)
     }
 
     fn load_checkpoint(path: &Path) -> Result<Checkpoint, Box<dyn std::error::Error>> {
-        let connection = Connection::open(path)?;
-        let payload: String =
-            connection.query_row("SELECT payload FROM checkpoint WHERE id = 1", [], |row| {
-                row.get(0)
-            })?;
-        Ok(serde_json::from_str(&payload)?)
+        Ok(serde_json::from_reader(fs::File::open(path)?)?)
     }
 
     fn apply_checkpoint_config(
@@ -1285,7 +1270,6 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::{build_shift_table, ParallelResults, State};
-    use rusqlite::Connection;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::Mutex;
 
@@ -1843,7 +1827,7 @@ mod tests {
         let cols = 4;
         let table = build_shift_table(&primes, cols);
         let path = std::env::temp_dir().join(format!(
-            "hlsearch-checkpoint-{}-{}.sqlite",
+            "hlsearch-checkpoint-{}-{}.json",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1857,13 +1841,8 @@ mod tests {
             next_idx: 2,
         }];
         saved.write_checkpoint(&path, 1, &stack).unwrap();
-        let payload: String = Connection::open(&path)
-            .unwrap()
-            .query_row("SELECT payload FROM checkpoint WHERE id = 1", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert!(!payload.contains('\n'));
+        let payload = std::fs::read_to_string(&path).unwrap();
+        assert!(payload.trim_start().starts_with('{'));
         let loaded = State::load_checkpoint(&path).unwrap();
         assert_eq!(loaded.depth, 1);
         assert_eq!(loaded.stack[0].next_idx, 2);
@@ -1877,12 +1856,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_json_checkpoint_migrates_to_sqlite() {
+    fn legacy_json_checkpoint_migrates_to_json() {
         let primes = vec![2];
         let cols = 4;
         let state = State::new(primes, cols, build_shift_table(&[2], cols));
         let json_path = unique_checkpoint_path("legacy-checkpoint").with_extension("json");
-        let sqlite_path = unique_checkpoint_path("migrated-checkpoint");
+        let migrated_path = unique_checkpoint_path("migrated-checkpoint");
         let checkpoint = super::Checkpoint {
             mode: super::SearchMode::Sequential,
             depth: 1,
@@ -1905,15 +1884,15 @@ mod tests {
         serde_json::to_writer(std::fs::File::create(&json_path).unwrap(), &checkpoint).unwrap();
 
         state
-            .migrate_legacy_checkpoint(&json_path, &sqlite_path)
+            .migrate_legacy_checkpoint(&json_path, &migrated_path)
             .unwrap();
-        let migrated = State::load_checkpoint(&sqlite_path).unwrap();
+        let migrated = State::load_checkpoint(&migrated_path).unwrap();
         assert_eq!(migrated.depth, 1);
         assert_eq!(migrated.key, vec![1]);
         assert_eq!(migrated.node_count, 17);
 
         std::fs::remove_file(json_path).unwrap();
-        std::fs::remove_file(sqlite_path).unwrap();
+        std::fs::remove_file(migrated_path).unwrap();
     }
 
     #[test]
@@ -1940,7 +1919,7 @@ mod tests {
 
     fn unique_checkpoint_path(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
-            "hlsearch-{label}-{}-{}.sqlite",
+            "hlsearch-{label}-{}-{}.json",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2122,12 +2101,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let checkpoint: String = Connection::open(&path)
-            .unwrap()
-            .query_row("SELECT payload FROM checkpoint WHERE id = 1", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
+        let checkpoint = std::fs::read_to_string(&path).unwrap();
         assert!(checkpoint.contains("\"completed\""));
         assert!(checkpoint.contains("\"in_progress\""));
         assert!(!checkpoint.contains("\"work_prefixes\""));

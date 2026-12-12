@@ -5,7 +5,7 @@
 RustHLSearch is a Rust 2021 command-line program for searching prime-shift
 sequences. The implementation is split across `src/main.rs`, `src/search.rs`,
 `src/bitmask.rs`, `src/primes.rs`, `src/output.rs`, and
-`src/rocksdb_output.rs`. It uses SQLite for checkpoint persistence and RocksDB
+`src/rocksdb_output.rs`. It uses JSON for checkpoint persistence and RocksDB
 for shift-path persistence.
 
 ## Build, test, and lint
@@ -32,7 +32,7 @@ after Rust changes and run the narrowest relevant tests before broader checks.
 - `bitmask.rs` implements logical-size-aware bit masks and in-place AND plus
   popcount.
 - `search.rs` contains shift-table construction, iterative sequential and
-  Rayon-parallel DFS, result aggregation, and SQLite-backed checkpoint/resume
+  Rayon-parallel DFS, result aggregation, and JSON-backed checkpoint/resume
   handling.
 - `rocksdb_output.rs` stores reusable shift-path prefixes and target paths in
   `HLSearch.rocksdb`.

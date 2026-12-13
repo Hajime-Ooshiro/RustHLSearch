@@ -26,7 +26,7 @@ const CF_NODES: &str = "nodes";
 const CF_INDEX: &str = "node_index";
 const CF_TARGETS: &str = "target_paths";
 const CF_META: &str = "meta";
-const PENDING_APPEND_LIMIT: usize = 1024;
+const GLOBAL_PENDING_APPEND_LIMIT: usize = 1024;
 
 type PendingAppends = Vec<(usize, Vec<usize>)>;
 
@@ -127,17 +127,11 @@ impl ShardStore {
         if path.is_empty() {
             return Ok(());
         }
-        let should_flush = {
-            let mut buffer = self
-                .pending_appends
-                .lock()
-                .map_err(|_| "バッファのロック取得に失敗しました".to_string())?;
-            buffer.push((max_count, path.to_vec()));
-            buffer.len() >= PENDING_APPEND_LIMIT
-        };
-        if should_flush {
-            self.flush()?;
-        }
+        let mut buffer = self
+            .pending_appends
+            .lock()
+            .map_err(|_| "バッファのロック取得に失敗しました".to_string())?;
+        buffer.push((max_count, path.to_vec()));
         Ok(())
     }
 
@@ -259,27 +253,24 @@ impl ShardStore {
         self.load_leaf_paths(self.depth, None, Some(max_count))
     }
 
+    #[cfg(test)]
     pub fn load_depth_paths(&self, depth: usize) -> Result<Vec<Vec<usize>>, String> {
         self.load_leaf_paths(depth, None, None)
     }
 
-    pub fn load_viable_depth_paths(
-        &self,
-        depth: usize,
-        min_score: usize,
-    ) -> Result<Vec<Vec<usize>>, String> {
-        self.load_leaf_paths(depth, Some(min_score), None)
-    }
-
-    fn load_leaf_paths(
+    fn for_each_leaf_path<F>(
         &self,
         depth: usize,
         min_score: Option<usize>,
         max_count: Option<usize>,
-    ) -> Result<Vec<Vec<usize>>, String> {
+        callback: &mut F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(Vec<usize>) -> Result<(), String>,
+    {
         self.flush()?;
         if depth == 0 || depth > MAX_DEPTH {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let leaves: Vec<NodeRecord> = self
             .load_nodes(depth)?
@@ -330,6 +321,23 @@ impl ShardStore {
         for path in &mut paths {
             path.reverse();
         }
+        for path in paths {
+            callback(path)?;
+        }
+        Ok(())
+    }
+
+    fn load_leaf_paths(
+        &self,
+        depth: usize,
+        min_score: Option<usize>,
+        max_count: Option<usize>,
+    ) -> Result<Vec<Vec<usize>>, String> {
+        let mut paths = Vec::new();
+        self.for_each_leaf_path(depth, min_score, max_count, &mut |path| {
+            paths.push(path);
+            Ok(())
+        })?;
         Ok(paths)
     }
 
@@ -396,6 +404,7 @@ pub struct ShiftPathStore {
     clear_existing: bool,
     config_hash: u64,
     shards: Arc<Mutex<HashMap<usize, ShardStore>>>,
+    pending_appends: Arc<Mutex<usize>>,
 }
 
 impl ShiftPathStore {
@@ -413,6 +422,7 @@ impl ShiftPathStore {
             clear_existing,
             config_hash,
             shards: Arc::new(Mutex::new(HashMap::new())),
+            pending_appends: Arc::new(Mutex::new(0)),
         };
         for index in store.shard_indexes()? {
             store.shard(index)?;
@@ -424,10 +434,30 @@ impl ShiftPathStore {
         if path.is_empty() {
             return Ok(());
         }
-        self.shard(shard_index(path))?.append(max_count, path)
+        self.shard(shard_index(path))?.append(max_count, path)?;
+        let mut pending = self
+            .pending_appends
+            .lock()
+            .map_err(|_| "全体パスバッファのロック取得に失敗しました".to_string())?;
+        *pending += 1;
+        if *pending >= GLOBAL_PENDING_APPEND_LIMIT {
+            self.flush_loaded_shards()?;
+            *pending = 0;
+        }
+        Ok(())
     }
 
     pub fn flush(&self) -> Result<(), String> {
+        let mut pending = self
+            .pending_appends
+            .lock()
+            .map_err(|_| "全体パスバッファのロック取得に失敗しました".to_string())?;
+        self.flush_loaded_shards()?;
+        *pending = 0;
+        Ok(())
+    }
+
+    fn flush_loaded_shards(&self) -> Result<(), String> {
         for shard in self.loaded_shards()? {
             shard.flush()?;
         }
@@ -440,9 +470,14 @@ impl ShiftPathStore {
     }
 
     pub fn clear_all_paths(&self) -> Result<(), String> {
+        self.flush()?;
         for index in self.shard_indexes()? {
             self.shard(index)?.clear_all_paths()?;
         }
+        *self
+            .pending_appends
+            .lock()
+            .map_err(|_| "全体パスバッファのロック取得に失敗しました".to_string())? = 0;
         Ok(())
     }
 
@@ -450,16 +485,47 @@ impl ShiftPathStore {
         self.load_paths(|shard| shard.load_result_paths(max_count))
     }
 
+    pub fn for_each_result_path<F>(&self, max_count: usize, mut callback: F) -> Result<(), String>
+    where
+        F: FnMut(Vec<usize>) -> Result<(), String>,
+    {
+        self.flush()?;
+        for shard in self.all_shards()? {
+            shard.for_each_leaf_path(self.depth, None, Some(max_count), &mut callback)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn load_depth_paths(&self, depth: usize) -> Result<Vec<Vec<usize>>, String> {
         self.load_paths(|shard| shard.load_depth_paths(depth))
     }
 
-    pub fn load_viable_depth_paths(
+    pub fn for_each_depth_path<F>(&self, depth: usize, mut callback: F) -> Result<(), String>
+    where
+        F: FnMut(Vec<usize>) -> Result<(), String>,
+    {
+        self.flush()?;
+        for shard in self.all_shards()? {
+            shard.for_each_leaf_path(depth, None, None, &mut callback)?;
+        }
+        Ok(())
+    }
+
+    pub fn for_each_viable_depth_path<F>(
         &self,
         depth: usize,
         min_score: usize,
-    ) -> Result<Vec<Vec<usize>>, String> {
-        self.load_paths(|shard| shard.load_viable_depth_paths(depth, min_score))
+        mut callback: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(Vec<usize>) -> Result<(), String>,
+    {
+        self.flush()?;
+        for shard in self.all_shards()? {
+            shard.for_each_leaf_path(depth, Some(min_score), None, &mut callback)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -474,6 +540,7 @@ impl ShiftPathStore {
 
     #[cfg(test)]
     pub(crate) fn load_nodes(&self, depth: usize) -> Result<Vec<(u64, NodeRecord)>, String> {
+        self.flush()?;
         let mut nodes = Vec::new();
         for shard in self.all_shards()? {
             nodes.extend(shard.load_nodes(depth)?);
@@ -486,10 +553,35 @@ impl ShiftPathStore {
         self.load_paths(|shard| shard.load_target_paths())
     }
 
+    pub fn for_each_target_path<F>(&self, mut callback: F) -> Result<(), String>
+    where
+        F: FnMut(Vec<usize>) -> Result<(), String>,
+    {
+        self.flush()?;
+        for shard in self.all_shards()? {
+            let targets_cf = cf(&shard.db, CF_TARGETS)?;
+            let prefix = target_prefix(shard.depth);
+            for item in shard
+                .db
+                .iterator_cf(targets_cf, IteratorMode::From(&prefix, Direction::Forward))
+            {
+                let (key, _) = item.map_err(err)?;
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                let shifts: Vec<usize> =
+                    serde_json::from_slice(&key[prefix.len()..]).map_err(err)?;
+                callback(shifts)?;
+            }
+        }
+        Ok(())
+    }
+
     fn load_paths<F>(&self, load: F) -> Result<Vec<Vec<usize>>, String>
     where
         F: Fn(&ShardStore) -> Result<Vec<Vec<usize>>, String>,
     {
+        self.flush()?;
         let mut paths = Vec::new();
         for shard in self.all_shards()? {
             paths.extend(load(&shard)?);
@@ -797,7 +889,7 @@ mod tests {
         let path = database_path();
         let store = ShiftPathStore::create(&path, 1, true, 12345).unwrap();
 
-        for _ in 0..super::PENDING_APPEND_LIMIT {
+        for _ in 0..super::GLOBAL_PENDING_APPEND_LIMIT {
             store.append(4, &[1]).unwrap();
         }
 

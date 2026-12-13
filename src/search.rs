@@ -113,6 +113,7 @@ struct ParallelResults {
     results: Mutex<SearchResult>,
     target: usize,
     target_depth: usize,
+    stream_results: bool,
     shift_path_store: Option<ShiftPathStore>,
 }
 
@@ -140,7 +141,9 @@ impl ParallelResults {
                 store.append_target(target_count, key)?;
             }
             results.target_count = target_count;
-            results.target_shifts.push(key.to_vec());
+            if !self.stream_results {
+                results.target_shifts.push(key.to_vec());
+            }
         }
         Ok(())
     }
@@ -162,16 +165,22 @@ impl ParallelResults {
             self.max_score.store(score, Ordering::Relaxed);
             results.results = 1;
             results.shifts.clear();
-            results.shifts.push(key.to_vec());
+            if !self.stream_results {
+                results.shifts.push(key.to_vec());
+            }
             return Ok(());
         }
 
-        if let Err(index) = results
-            .shifts
-            .binary_search_by(|existing| existing.as_slice().cmp(key))
-        {
-            results.results += 1;
-            results.shifts.insert(index, key.to_vec());
+        results.results += 1;
+        if !self.stream_results {
+            if let Err(index) = results
+                .shifts
+                .binary_search_by(|existing| existing.as_slice().cmp(key))
+            {
+                results.shifts.insert(index, key.to_vec());
+            } else {
+                results.results -= 1;
+            }
         }
         Ok(())
     }
@@ -231,6 +240,7 @@ pub struct State {
     pub shifts: Vec<Vec<usize>>,
     pub node_count: u64,
     pub checkpoint_interval: u64,
+    stream_results: bool,
     shift_table: Vec<Vec<BitMask>>,
     shift_path_store: Option<ShiftPathStore>,
     progress_bar: Option<ProgressBar>,
@@ -251,6 +261,7 @@ impl State {
             shifts: Vec::new(),
             node_count: 0,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
+            stream_results: false,
             shift_table,
             shift_path_store: None,
             progress_bar: None,
@@ -269,6 +280,35 @@ impl State {
             target_depth: self.target_depth,
             checkpoint_interval: self.checkpoint_interval,
         }
+    }
+
+    pub fn set_stream_results(&mut self, enabled: bool) {
+        self.stream_results = enabled;
+    }
+
+    pub fn load_persisted_results(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(store) = self.shift_path_store.clone() else {
+            return Err("結果パスを読み込む RocksDB がありません".into());
+        };
+        self.shifts.clear();
+        store
+            .for_each_result_path(self.max_score, |path| {
+                self.shifts.push(path);
+                Ok(())
+            })
+            .map_err(std::io::Error::other)?;
+        self.shifts.sort_unstable();
+        self.shifts.dedup();
+        self.target_shifts.clear();
+        store
+            .for_each_target_path(|path| {
+                self.target_shifts.push(path);
+                Ok(())
+            })
+            .map_err(std::io::Error::other)?;
+        self.target_shifts.sort_unstable();
+        self.target_shifts.dedup();
+        Ok(())
     }
 
     pub fn finish_progress(&self, completed: bool) {
@@ -295,17 +335,19 @@ impl State {
         max_score: usize,
         results: usize,
         depth: usize,
+        key: &[usize],
     ) {
         let Some(progress_bar) = progress_bar else {
             return;
         };
         progress_bar.set_position(nodes);
         progress_bar.set_message(format!(
-            "探索中: nodes={} best={} hits={} depth={}",
+            "探索中: nodes={} best={} hits={} depth={} key={:?}",
             HumanCount(nodes),
             max_score,
             results,
-            depth
+            depth,
+            key
         ));
     }
 
@@ -387,8 +429,12 @@ impl State {
         let Some(store) = self.shift_path_store.as_ref() else {
             return Ok(None);
         };
-        let paths = store
-            .load_viable_depth_paths(depth - 1, self.target)
+        let mut paths = Vec::new();
+        store
+            .for_each_viable_depth_path(depth - 1, self.target, |path| {
+                paths.push(path);
+                Ok(())
+            })
             .map_err(std::io::Error::other)?;
         Ok((!paths.is_empty()).then_some(paths))
     }
@@ -400,10 +446,14 @@ impl State {
         let Some(store) = self.shift_path_store.as_ref() else {
             return Ok(Vec::new());
         };
+        let mut paths = Vec::new();
         store
-            .load_depth_paths(depth)
-            .map_err(std::io::Error::other)
-            .map_err(Into::into)
+            .for_each_depth_path(depth, |path| {
+                paths.push(path);
+                Ok(())
+            })
+            .map_err(std::io::Error::other)?;
+        Ok(paths)
     }
 
     fn aggregate_leaf_result(&mut self, score: usize, key: &[usize]) -> Result<(), String> {
@@ -420,11 +470,17 @@ impl State {
             self.max_score = score;
             self.results = 1;
             self.shifts.clear();
-            self.shifts.push(key.to_vec());
+            if !self.stream_results {
+                self.shifts.push(key.to_vec());
+            }
             // info!("best level={} key={:?} score={}", key.len() - 1, key, score);
             return Ok(());
         }
         if score == self.max_score {
+            if self.stream_results {
+                self.results += 1;
+                return Ok(());
+            }
             if self
                 .shifts
                 .iter()
@@ -458,7 +514,9 @@ impl State {
                 store.append_target(target_count, key)?;
             }
             self.target_count = target_count;
-            self.target_shifts.push(key.to_vec());
+            if !self.stream_results {
+                self.target_shifts.push(key.to_vec());
+            }
         }
         Ok(())
     }
@@ -559,6 +617,7 @@ impl State {
             self.max_score,
             self.results,
             self.key.len(),
+            &self.key,
         );
 
         loop {
@@ -612,6 +671,7 @@ impl State {
                     self.max_score,
                     self.results,
                     self.key.len(),
+                    &self.key,
                 );
                 info!(
                     "探索経過: nodes={} hits={} depth={} key={:?}",
@@ -823,6 +883,7 @@ impl State {
             results: Mutex::new(SearchResult::default()),
             target: self.target,
             target_depth: self.target_depth,
+            stream_results: self.stream_results,
             shift_path_store: self.shift_path_store.clone(),
         });
         let node_count = Arc::new(AtomicU64::new(0));
@@ -944,6 +1005,7 @@ impl State {
             shared.max_score,
             shared.results,
             0,
+            &[],
         );
 
         jobs.into_par_iter()
@@ -1072,6 +1134,7 @@ impl State {
                     shared.max_score,
                     shared.results,
                     key.len(),
+                    &key,
                 );
                 self.write_parallel_checkpoint(ctx, false, true)?;
             }
@@ -1410,6 +1473,7 @@ mod tests {
             results: Mutex::new(Default::default()),
             target: 0,
             target_depth: 1,
+            stream_results: false,
             shift_path_store: None,
         };
 
@@ -1430,6 +1494,7 @@ mod tests {
             results: Mutex::new(Default::default()),
             target: 0,
             target_depth: 1,
+            stream_results: false,
             shift_path_store: None,
         };
 

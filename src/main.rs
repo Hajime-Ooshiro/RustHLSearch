@@ -164,6 +164,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .exists()
         .then_some(checkpoint_path.as_path());
     state.set_shift_path_store(&shift_path, cli.depth, resume_path.is_none())?;
+    state.set_stream_results(true);
     let stored_depth_paths = state.load_stored_depth_paths(cli.depth)?;
     if !stored_depth_paths.is_empty() {
         info!(
@@ -209,6 +210,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+
+    state.load_persisted_results()?;
 
     if checkpoint_path.exists() {
         std::fs::remove_file(&checkpoint_path)?;

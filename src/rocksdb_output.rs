@@ -12,7 +12,7 @@
 
 use rocksdb::{ColumnFamilyDescriptor, Direction, IteratorMode, Options, WriteBatch, DB};
 use serde::{Deserialize, Serialize};
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +26,7 @@ const CF_NODES: &str = "nodes";
 const CF_INDEX: &str = "node_index";
 const CF_TARGETS: &str = "target_paths";
 const CF_META: &str = "meta";
+const PENDING_APPEND_LIMIT: usize = 1024;
 
 type PendingAppends = Vec<(usize, Vec<usize>)>;
 
@@ -126,12 +127,16 @@ impl ShardStore {
         if path.is_empty() {
             return Ok(());
         }
-        {
+        let should_flush = {
             let mut buffer = self
                 .pending_appends
                 .lock()
                 .map_err(|_| "バッファのロック取得に失敗しました".to_string())?;
             buffer.push((max_count, path.to_vec()));
+            buffer.len() >= PENDING_APPEND_LIMIT
+        };
+        if should_flush {
+            self.flush()?;
         }
         Ok(())
     }
@@ -290,17 +295,34 @@ impl ShardStore {
         let mut parent_ids: Vec<Option<u64>> =
             leaves.iter().map(|leaf| leaf.parent_node_id).collect();
         let mut cache: HashMap<u64, NodeRecord> = HashMap::new();
+        let nodes_cf = cf(&self.db, CF_NODES)?;
 
         for _ in 1..depth {
+            let mut missing_ids = Vec::new();
+            let mut missing_set = HashSet::new();
+            for node_id in parent_ids.iter().flatten().copied() {
+                if !cache.contains_key(&node_id) && missing_set.insert(node_id) {
+                    missing_ids.push(node_id);
+                }
+            }
+            let values = self.db.multi_get_cf(
+                missing_ids
+                    .iter()
+                    .map(|node_id| (nodes_cf, node_id.to_be_bytes())),
+            );
+            for (node_id, value) in missing_ids.into_iter().zip(values) {
+                let value = value
+                    .map_err(err)?
+                    .ok_or_else(|| format!("node_id {node_id} がありません"))?;
+                cache.insert(node_id, serde_json::from_slice(&value).map_err(err)?);
+            }
+
             for (path, parent_id) in paths.iter_mut().zip(parent_ids.iter_mut()) {
                 let node_id =
                     parent_id.ok_or_else(|| format!("depth {depth} の親ノードが欠けています"))?;
-                if let Entry::Vacant(entry) = cache.entry(node_id) {
-                    let record = read_node(&self.db, node_id)?
-                        .ok_or_else(|| format!("node_id {node_id} がありません"))?;
-                    entry.insert(record);
-                }
-                let record = &cache[&node_id];
+                let record = cache
+                    .get(&node_id)
+                    .ok_or_else(|| format!("node_id {node_id} がありません"))?;
                 path.push(record.shift);
                 *parent_id = record.parent_node_id;
             }
@@ -765,6 +787,22 @@ mod tests {
 
         assert_eq!(store.pending_append_count(), 0);
         assert!(store.node_is_buffered(&[1]).unwrap());
+
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn append_auto_flushes_when_pending_buffer_reaches_its_limit() {
+        let path = database_path();
+        let store = ShiftPathStore::create(&path, 1, true, 12345).unwrap();
+
+        for _ in 0..super::PENDING_APPEND_LIMIT {
+            store.append(4, &[1]).unwrap();
+        }
+
+        assert_eq!(store.pending_append_count(), 0);
+        assert_eq!(store.load_nodes(1).unwrap().len(), 1);
 
         drop(store);
         std::fs::remove_dir_all(path).unwrap();

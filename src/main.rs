@@ -9,7 +9,10 @@ use indicatif::{ProgressBar, ProgressStyle};
 use log::{info, LevelFilter};
 use output::with_timestamp;
 use primes::{generate_primes, MAX_PRIME};
-use search::{build_shift_table, SearchMode, State};
+use search::{
+    build_shift_table, SearchConfig, SearchMode, SearchResult, State, DEFAULT_CHECKPOINT_INTERVAL,
+    DEFAULT_TARGET, DEFAULT_TARGET_DEPTH,
+};
 use serde::Serialize;
 use simple_logger::SimpleLogger;
 use std::fs::File;
@@ -20,29 +23,20 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const CHECKPOINT_FILENAME: &str = "checkpoint.json";
-const COLS: usize = 3159;
+const DEFAULT_COLS: usize = 3159;
 
 #[derive(Serialize)]
 struct OutputFile<'a> {
     config: OutputConfig<'a>,
-    result: OutputResult,
+    result: SearchResult,
 }
 
 #[derive(Serialize)]
 struct OutputConfig<'a> {
     mode: &'a str,
-    depth: usize,
-    cols: usize,
+    #[serde(flatten)]
+    settings: SearchConfig,
     elapsed: String,
-}
-
-#[derive(Serialize)]
-struct OutputResult {
-    max_score: usize,
-    results: usize,
-    shifts: Vec<Vec<usize>>,
-    target_count: usize,
-    target_shifts: Vec<Vec<usize>>,
 }
 
 #[derive(Parser, Debug)]
@@ -63,9 +57,22 @@ pub struct Cli {
     #[arg(short, long, default_value = ".", help = "出力ディレクトリ")]
     pub output_dir: PathBuf,
 
+    #[arg(long, default_value_t = DEFAULT_COLS, help = "対象列数")]
+    pub cols: usize,
+
+    #[arg(long, default_value_t = DEFAULT_TARGET, help = "枝刈り・一致判定の目標値")]
+    pub target: usize,
+
     #[arg(
         long,
-        default_value_t = 100_000,
+        default_value_t = DEFAULT_TARGET_DEPTH,
+        help = "ターゲット一致を記録する深さ"
+    )]
+    pub target_depth: usize,
+
+    #[arg(
+        long,
+        default_value_t = DEFAULT_CHECKPOINT_INTERVAL,
         help = "チェックポイント保存周期 (ノード数)"
     )]
     pub checkpoint_interval: u64,
@@ -78,6 +85,18 @@ impl Cli {
         }
         if self.checkpoint_interval == 0 {
             return Err("checkpoint-interval must be at least 1".to_string());
+        }
+        if self.cols == 0 {
+            return Err("cols must be at least 1".to_string());
+        }
+        if self.target_depth == 0 {
+            return Err("target-depth must be at least 1".to_string());
+        }
+        if self.target_depth > available_primes {
+            return Err(format!(
+                "target-depth ({}) cannot exceed available primes ({})",
+                self.target_depth, available_primes
+            ));
         }
         if self.depth > available_primes {
             return Err(format!(
@@ -117,9 +136,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let start_time = Instant::now();
-    let shift_table = build_shift_table(&primes[..cli.depth], COLS);
-    let mut state = State::new(primes, COLS, shift_table);
+    let shift_table = build_shift_table(&primes[..cli.depth], cli.cols);
+    let mut state = State::new(primes, cli.cols, shift_table);
+    state.target = cli.target;
+    state.target_depth = cli.target_depth;
     state.checkpoint_interval = cli.checkpoint_interval;
+    let search_config = state.config(cli.depth);
     let progress_bar = ProgressBar::new_spinner();
     progress_bar.set_style(
         ProgressStyle::with_template("{spinner:.cyan} {msg}")?
@@ -132,26 +154,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&cli.output_dir)?;
     let shift_path = cli.output_dir.join("HLSearch.rocksdb");
     let checkpoint_path = cli.output_dir.join(CHECKPOINT_FILENAME);
-    let legacy_checkpoint_path = cli.output_dir.join("checkpoint.json");
     let legacy_backup_path = cli.output_dir.join("checkpoint.bak");
-    if !checkpoint_path.exists() {
-        let legacy_path = if legacy_checkpoint_path.exists() {
-            Some(legacy_checkpoint_path.as_path())
-        } else if legacy_backup_path.exists() {
-            Some(legacy_backup_path.as_path())
-        } else {
-            None
-        };
-        if let Some(legacy_path) = legacy_path {
-            state.migrate_legacy_checkpoint(legacy_path, &checkpoint_path)?;
-            if legacy_checkpoint_path.exists() {
-                std::fs::remove_file(&legacy_checkpoint_path)?;
-            }
-            if legacy_backup_path.exists() {
-                std::fs::remove_file(&legacy_backup_path)?;
-            }
-            info!("旧形式のチェックポイントを JSON に移行しました");
-        }
+    if !checkpoint_path.exists() && legacy_backup_path.exists() {
+        state.migrate_legacy_checkpoint(&legacy_backup_path, &checkpoint_path)?;
+        std::fs::remove_file(&legacy_backup_path)?;
+        info!("旧形式のチェックポイントを JSON に移行しました");
     }
     let resume_path = checkpoint_path
         .exists()
@@ -234,16 +241,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 SearchMode::Sequential => "sequential",
                 SearchMode::Parallel => "parallel",
             },
-            depth: cli.depth,
-            cols: COLS,
+            settings: search_config,
             elapsed: format!("{elapsed:?}"),
         },
-        result: OutputResult {
+        result: SearchResult {
             max_score: state.max_score,
             results: state.results,
             shifts: state.shifts,
             target_count: state.target_count,
             target_shifts: state.target_shifts,
+            node_count: state.node_count,
         },
     };
     serde_json::to_writer_pretty(&mut result_writer, &output)?;
@@ -262,7 +269,10 @@ mod tests {
             depth: 1,
             mode: SearchMode::Sequential,
             output_dir: PathBuf::from("."),
-            checkpoint_interval: 100_000,
+            cols: DEFAULT_COLS,
+            target: DEFAULT_TARGET,
+            target_depth: 3,
+            checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
         }
     }
 
@@ -282,8 +292,20 @@ mod tests {
     }
 
     #[test]
-    fn cli_rejects_removed_cols_option() {
-        assert!(Cli::try_parse_from(["hlsearch", "--cols", "100"]).is_err());
+    fn cli_accepts_configurable_search_settings() {
+        let cli = Cli::try_parse_from([
+            "hlsearch",
+            "--cols",
+            "100",
+            "--target",
+            "10",
+            "--target-depth",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(cli.cols, 100);
+        assert_eq!(cli.target, 10);
+        assert_eq!(cli.target_depth, 3);
     }
 
     #[test]
@@ -305,12 +327,13 @@ mod tests {
 
     #[test]
     fn output_result_serializes_best_score_shifts() {
-        let json = serde_json::to_value(OutputResult {
+        let json = serde_json::to_value(SearchResult {
             max_score: 447,
             results: 1,
             shifts: vec![vec![1, 1, 4]],
             target_count: 0,
             target_shifts: Vec::new(),
+            node_count: 0,
         })
         .unwrap();
 

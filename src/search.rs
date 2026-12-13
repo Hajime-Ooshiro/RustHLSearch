@@ -6,9 +6,14 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+pub const DEFAULT_TARGET: usize = 447;
+pub const DEFAULT_TARGET_DEPTH: usize = 249;
+pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 30_030;
 
 /// 基底行の生成と補集合シフトテーブルの作成
 pub fn build_shift_table(primes: &[usize], cols: usize) -> Vec<Vec<BitMask>> {
@@ -83,27 +88,46 @@ pub enum SearchMode {
     Parallel,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct SharedResults {
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SearchConfig {
+    pub depth: usize,
+    pub cols: usize,
+    pub target: usize,
+    pub target_depth: usize,
+    pub checkpoint_interval: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SearchResult {
     pub max_score: usize,
     pub results: usize,
     pub shifts: Vec<Vec<usize>>,
     pub target_count: usize,
     pub target_shifts: Vec<Vec<usize>>,
+    #[serde(skip_serializing)]
     pub node_count: u64,
 }
 
 struct ParallelResults {
     max_score: AtomicUsize,
-    results: Mutex<SharedResults>,
+    results: Mutex<SearchResult>,
     target: usize,
+    target_depth: usize,
     shift_path_store: Option<ShiftPathStore>,
 }
 
 impl ParallelResults {
-    fn record_target(&self, depth: usize, score: usize, key: &[usize]) -> Result<(), String> {
-        if depth == 249 && score == self.target {
-            let mut results = self.results.lock().unwrap();
+    fn record_target(
+        &self,
+        current_depth: usize,
+        score: usize,
+        key: &[usize],
+    ) -> Result<(), String> {
+        if current_depth == self.target_depth && score == self.target {
+            let mut results = self
+                .results
+                .lock()
+                .map_err(|_| "並列結果ロック取得に失敗しました".to_string())?;
             if results
                 .target_shifts
                 .iter()
@@ -126,7 +150,10 @@ impl ParallelResults {
             return Ok(());
         }
 
-        let mut results = self.results.lock().unwrap();
+        let mut results = self
+            .results
+            .lock()
+            .map_err(|_| "並列結果ロック取得に失敗しました".to_string())?;
         let current = self.max_score.load(Ordering::Relaxed);
         if score < current {
             return Ok(());
@@ -149,10 +176,14 @@ impl ParallelResults {
         Ok(())
     }
 
-    fn snapshot(&self) -> SharedResults {
-        let mut results = self.results.lock().unwrap().clone();
+    fn snapshot(&self) -> Result<SearchResult, String> {
+        let mut results = self
+            .results
+            .lock()
+            .map_err(|_| "並列結果ロック取得に失敗しました".to_string())?
+            .clone();
         results.max_score = self.max_score.load(Ordering::Relaxed);
-        results
+        Ok(results)
     }
 }
 
@@ -193,6 +224,7 @@ pub struct State {
     pub zero_mask: BitMask,
     pub max_score: usize,
     pub target: usize,
+    pub target_depth: usize,
     pub target_count: usize,
     pub target_shifts: Vec<Vec<usize>>,
     pub results: usize,
@@ -211,13 +243,14 @@ impl State {
             key: Vec::new(),
             zero_mask: BitMask::new_ones(cols),
             max_score: 0,
-            target: 447,
+            target: DEFAULT_TARGET,
+            target_depth: DEFAULT_TARGET_DEPTH,
             target_count: 0,
             target_shifts: Vec::new(),
             results: 0,
             shifts: Vec::new(),
             node_count: 0,
-            checkpoint_interval: 100_000,
+            checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
             shift_table,
             shift_path_store: None,
             progress_bar: None,
@@ -226,6 +259,16 @@ impl State {
 
     pub fn set_progress_bar(&mut self, progress_bar: ProgressBar) {
         self.progress_bar = Some(progress_bar);
+    }
+
+    pub fn config(&self, depth: usize) -> SearchConfig {
+        SearchConfig {
+            depth,
+            cols: self.zero_mask.size(),
+            target: self.target,
+            target_depth: self.target_depth,
+            checkpoint_interval: self.checkpoint_interval,
+        }
     }
 
     pub fn finish_progress(&self, completed: bool) {
@@ -338,7 +381,7 @@ impl State {
         &self,
         depth: usize,
     ) -> Result<Option<ShiftPaths>, Box<dyn std::error::Error>> {
-        if depth == 0 {
+        if depth == 0 || self.target_depth < depth {
             return Ok(None);
         }
         let Some(store) = self.shift_path_store.as_ref() else {
@@ -378,7 +421,7 @@ impl State {
             self.results = 1;
             self.shifts.clear();
             self.shifts.push(key.to_vec());
-            info!("best level={} key={:?} score={}", key.len() - 1, key, score);
+            // info!("best level={} key={:?} score={}", key.len() - 1, key, score);
             return Ok(());
         }
         if score == self.max_score {
@@ -398,11 +441,11 @@ impl State {
 
     fn aggregate_target_result(
         &mut self,
-        depth: usize,
+        current_depth: usize,
         score: usize,
         key: &[usize],
     ) -> Result<(), String> {
-        if depth == 249 && score == self.target {
+        if current_depth == self.target_depth && score == self.target {
             if self
                 .target_shifts
                 .iter()
@@ -570,14 +613,13 @@ impl State {
                     self.results,
                     self.key.len(),
                 );
-                // info!(
-                //     "探索経過: nodes={} best={} hits={} depth={} key={:?}",
-                //     self.node_count,
-                //     self.max_score,
-                //     self.results,
-                //     self.key.len(),
-                //     self.key
-                // );
+                info!(
+                    "探索経過: nodes={} hits={} depth={} key={:?}",
+                    self.node_count,
+                    self.results,
+                    self.key.len(),
+                    self.key
+                );
                 checkpoint_due = true;
             }
 
@@ -598,10 +640,14 @@ impl State {
                     .map_err(std::io::Error::other)?;
             }
 
+            if self.key.len() == self.target_depth && count == self.target {
+                let key = self.key.clone();
+                self.aggregate_target_result(key.len(), count, &key)
+                    .map_err(std::io::Error::other)?;
+            }
+
             if level + 1 >= depth {
                 let key = self.key.clone();
-                self.aggregate_target_result(depth, count, &key)
-                    .map_err(std::io::Error::other)?;
                 self.aggregate_leaf_result(count, &key)
                     .map_err(std::io::Error::other)?;
                 self.key.pop();
@@ -669,7 +715,8 @@ impl State {
         let file = fs::File::create(&temp_path)?;
         serde_json::to_writer_pretty(&file, checkpoint)?;
         file.sync_all()?;
-        fs::rename(&temp_path, path)?;
+        drop(file);
+        replace_file(&temp_path, path)?;
         Ok(())
     }
 
@@ -721,6 +768,7 @@ impl State {
             .wrapping_mul(31)
             .wrapping_add(self.zero_mask.size() as u64);
         hash = hash.wrapping_mul(31).wrapping_add(self.target as u64);
+        hash = hash.wrapping_mul(31).wrapping_add(self.target_depth as u64);
         hash
     }
 
@@ -756,7 +804,7 @@ impl State {
         depth: usize,
         checkpoint_path: Option<&Path>,
         resume_path: Option<&Path>,
-    ) -> Result<SharedResults, Box<dyn std::error::Error>> {
+    ) -> Result<SearchResult, Box<dyn std::error::Error>> {
         let interrupted = AtomicBool::new(false);
         let (results, _) =
             self.search_parallel_interruptible(depth, checkpoint_path, resume_path, &interrupted)?;
@@ -769,11 +817,12 @@ impl State {
         checkpoint_path: Option<&Path>,
         resume_path: Option<&Path>,
         interrupted: &AtomicBool,
-    ) -> Result<(SharedResults, bool), Box<dyn std::error::Error>> {
+    ) -> Result<(SearchResult, bool), Box<dyn std::error::Error>> {
         let results = Arc::new(ParallelResults {
             max_score: AtomicUsize::new(0),
-            results: Mutex::new(SharedResults::default()),
+            results: Mutex::new(SearchResult::default()),
             target: self.target,
+            target_depth: self.target_depth,
             shift_path_store: self.shift_path_store.clone(),
         });
         let node_count = Arc::new(AtomicU64::new(0));
@@ -811,7 +860,10 @@ impl State {
                 results
                     .max_score
                     .store(checkpoint.max_score, Ordering::Relaxed);
-                *results.results.lock().unwrap() = SharedResults {
+                *results
+                    .results
+                    .lock()
+                    .map_err(|_| "並列結果ロック取得に失敗しました")? = SearchResult {
                     max_score: checkpoint.max_score,
                     results: checkpoint.results,
                     shifts,
@@ -820,7 +872,9 @@ impl State {
                     node_count: checkpoint.node_count,
                 };
                 {
-                    let mut progress = progress.lock().unwrap();
+                    let mut progress = progress
+                        .lock()
+                        .map_err(|_| "並列進捗ロック取得に失敗しました")?;
                     progress.completed = checkpoint.completed.iter().copied().collect();
                     progress.in_progress = checkpoint
                         .in_progress
@@ -864,7 +918,9 @@ impl State {
             self.parallel_work_items(split_depth)?
         };
         let jobs = {
-            let progress = progress.lock().unwrap();
+            let progress = progress
+                .lock()
+                .map_err(|_| "並列進捗ロック取得に失敗しました")?;
             self.parallel_jobs(&work_items, &progress)?
         };
 
@@ -881,7 +937,7 @@ impl State {
             last_checkpoint_nodes: AtomicU64::new(node_count.load(Ordering::Relaxed)),
             progress_bar: self.progress_bar.clone(),
         };
-        let shared = results.snapshot();
+        let shared = results.snapshot().map_err(std::io::Error::other)?;
         Self::update_progress(
             ctx.progress_bar.as_ref(),
             node_count.load(Ordering::Relaxed),
@@ -903,7 +959,7 @@ impl State {
         if ctx.checkpoint_path.is_some() {
             self.write_parallel_checkpoint(&ctx, true, false)?;
         }
-        let mut shared = results.snapshot();
+        let mut shared = results.snapshot().map_err(std::io::Error::other)?;
         shared.node_count = node_count.load(Ordering::Relaxed);
         Ok((shared, !interrupted.load(Ordering::SeqCst)))
     }
@@ -975,7 +1031,7 @@ impl State {
                     if let Some(store) = &ctx.results.shift_path_store {
                         store.append(count, &key)?;
                     }
-                    ctx.results.record_target(depth, count, &key)?;
+                    ctx.results.record_target(key.len(), count, &key)?;
                     ctx.results.record_path(count, &key)?;
                 }
                 self.finish_parallel_job(index, 0, ctx)?;
@@ -1009,7 +1065,7 @@ impl State {
             if local_nodes >= self.checkpoint_interval {
                 let n = self.store_parallel_progress(index, &stack, &key, local_nodes, ctx)?;
                 local_nodes = 0;
-                let shared = ctx.results.snapshot();
+                let shared = ctx.results.snapshot()?;
                 Self::update_progress(
                     ctx.progress_bar.as_ref(),
                     n,
@@ -1058,12 +1114,19 @@ impl State {
                 if let Some(store) = &ctx.results.shift_path_store {
                     store.append(c_count, &key)?;
                 }
-                ctx.results.record_target(depth, c_count, &key)?;
+                ctx.results.record_target(key.len(), c_count, &key)?;
                 ctx.results.record_path(c_count, &key)?;
                 key.pop();
                 continue;
             }
 
+            if key.len() == self.target_depth && c_count == self.target {
+                let _guard = ctx
+                    .checkpoint_lock
+                    .lock()
+                    .map_err(|_| "チェックポイントロック取得に失敗しました".to_string())?;
+                ctx.results.record_target(key.len(), c_count, &key)?;
+            }
             if let Some(store) = &ctx.results.shift_path_store {
                 store.append(c_count, &key)?;
             }
@@ -1134,13 +1197,18 @@ impl State {
             return Ok(());
         }
         let _guard = if force_lock {
-            ctx.checkpoint_lock.lock().unwrap()
+            ctx.checkpoint_lock
+                .lock()
+                .map_err(|_| "チェックポイントロック取得に失敗しました".to_string())?
         } else {
             match ctx.checkpoint_lock.try_lock() {
                 Ok(guard) => guard,
-                Err(_) => {
+                Err(std::sync::TryLockError::WouldBlock) => {
                     log::debug!("チェックポイント書き込みスキップ (別スレッドが実行中)");
                     return Ok(());
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err("チェックポイントロックがpoisonされています".to_string());
                 }
             }
         };
@@ -1197,14 +1265,15 @@ impl State {
 
     fn parallel_split_depth(&self, depth: usize) -> usize {
         let target_tasks = rayon::current_num_threads() * 4;
+        let max_split_depth = depth.min(self.target_depth);
         let mut task_count: usize = 1;
-        for level in 0..depth {
+        for level in 0..max_split_depth {
             task_count = task_count.saturating_mul(self.primes[level]);
             if task_count >= target_tasks {
                 return level + 1;
             }
         }
-        depth
+        max_split_depth
     }
 
     fn parallel_work_items(&self, split_depth: usize) -> Result<Vec<WorkItem>, String> {
@@ -1280,6 +1349,45 @@ impl State {
     }
 }
 
+#[cfg(not(windows))]
+fn replace_file(temp_path: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(temp_path, path)
+}
+
+#[cfg(windows)]
+fn replace_file(temp_path: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x00000001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x00000008;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            existing_file_name: *const u16,
+            new_file_name: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+
+    let temp_path: Vec<u16> = temp_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    // Both paths are repository-controlled files on the same volume.
+    let result = unsafe {
+        MoveFileExW(
+            temp_path.as_ptr(),
+            path.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{build_shift_table, ParallelResults, State};
@@ -1301,6 +1409,7 @@ mod tests {
             max_score: AtomicUsize::new(0),
             results: Mutex::new(Default::default()),
             target: 0,
+            target_depth: 1,
             shift_path_store: None,
         };
 
@@ -1308,7 +1417,7 @@ mod tests {
         results.record_path(2, &[1]).unwrap();
         results.record_path(2, &[2]).unwrap();
 
-        let snapshot = results.snapshot();
+        let snapshot = results.snapshot().unwrap();
         assert_eq!(snapshot.max_score, 2);
         assert_eq!(snapshot.results, 2);
         assert_eq!(snapshot.shifts, vec![vec![1], vec![2]]);
@@ -1320,6 +1429,7 @@ mod tests {
             max_score: AtomicUsize::new(0),
             results: Mutex::new(Default::default()),
             target: 0,
+            target_depth: 1,
             shift_path_store: None,
         };
 
@@ -1329,7 +1439,7 @@ mod tests {
         for value in 0..20 {
             results.record_path(1, &[value]).unwrap();
         }
-        assert_eq!(results.snapshot().results, 20);
+        assert_eq!(results.snapshot().unwrap().results, 20);
 
         for value in (20..100).rev() {
             results.record_path(1, &[value]).unwrap();
@@ -1337,7 +1447,7 @@ mod tests {
         for value in 0..100 {
             results.record_path(1, &[value]).unwrap();
         }
-        assert_eq!(results.snapshot().results, 100);
+        assert_eq!(results.snapshot().unwrap().results, 100);
 
         for value in (100..120).rev() {
             results.record_path(1, &[value]).unwrap();
@@ -1346,7 +1456,7 @@ mod tests {
             results.record_path(1, &[value]).unwrap();
         }
 
-        let snapshot = results.snapshot();
+        let snapshot = results.snapshot().unwrap();
         assert_eq!(snapshot.results, 120);
         assert_eq!(
             snapshot.shifts,
@@ -1678,7 +1788,10 @@ mod tests {
     fn checkpoint_interval_defaults_to_100k() {
         let table = build_shift_table(&[2], 4);
         let state = State::new(vec![2], 4, table);
-        assert_eq!(state.checkpoint_interval, 100_000);
+        assert_eq!(
+            state.checkpoint_interval,
+            super::DEFAULT_CHECKPOINT_INTERVAL
+        );
     }
 
     #[test]
@@ -1711,6 +1824,26 @@ mod tests {
 
         assert_eq!(state.target_count, 1);
         assert_eq!(state.target_shifts, vec![key]);
+    }
+
+    #[test]
+    fn configurable_target_depth_records_sequential_and_parallel_matches() {
+        let primes = vec![2];
+        let table = build_shift_table(&primes, 4);
+
+        let mut sequential = State::new(primes.clone(), 4, table.clone());
+        sequential.target = 2;
+        sequential.target_depth = 1;
+        sequential.search_with_checkpoint(1, None, None).unwrap();
+        assert_eq!(sequential.target_count, 2);
+        assert_eq!(sequential.target_shifts.len(), 2);
+
+        let mut parallel = State::new(primes, 4, table);
+        parallel.target = 2;
+        parallel.target_depth = 1;
+        let result = parallel.search_parallel(1, None, None).unwrap();
+        assert_eq!(result.target_count, 2);
+        assert_eq!(result.target_shifts.len(), 2);
     }
 
     #[test]
@@ -1859,6 +1992,11 @@ mod tests {
         let loaded = State::load_checkpoint(&path).unwrap();
         assert_eq!(loaded.depth, 1);
         assert_eq!(loaded.stack[0].next_idx, 2);
+
+        saved.write_checkpoint(&path, 1, &stack).unwrap();
+        let replaced = State::load_checkpoint(&path).unwrap();
+        assert_eq!(replaced.depth, 1);
+        assert_eq!(replaced.stack[0].next_idx, 2);
 
         let mut resumed = State::new(primes, cols, table);
         resumed

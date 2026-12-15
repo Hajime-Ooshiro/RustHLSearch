@@ -1,6 +1,6 @@
 //! シフトパス木の RocksDB 永続化。
 //!
-//! - `nodes` CF:  key = node_id (u64 big-endian)
+//! - `nodes_depth_{d}` CF: key = node_id (u64 big-endian), 深さ d のノード
 //!   value = `{"parent_depth":..,"parent_node_id":..,"shift":..,"score":..}` (JSON)
 //! - `node_index` CF: (parent_node_id, shift) -> node_id (重複ノード検出用の補助インデックス)
 //! - `target_paths` CF: (depth, target_shifts JSON) -> target_count
@@ -12,7 +12,7 @@
 
 use rocksdb::{ColumnFamilyDescriptor, Direction, IteratorMode, Options, WriteBatch, DB};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +22,6 @@ const SHARD_CONFIG_FILENAME: &str = "shards.config";
 const DEPTH_SHIFT: u32 = 48;
 const SEQ_MASK: u64 = (1u64 << DEPTH_SHIFT) - 1;
 
-const CF_NODES: &str = "nodes";
 const CF_INDEX: &str = "node_index";
 const CF_TARGETS: &str = "target_paths";
 const CF_META: &str = "meta";
@@ -85,6 +84,15 @@ fn cf<'a>(db: &'a DB, name: &str) -> Result<&'a rocksdb::ColumnFamily, String> {
         .ok_or_else(|| format!("カラムファミリー {name} が見つかりません"))
 }
 
+fn nodes_cf_name(depth: usize) -> String {
+    format!("nodes_depth_{depth}")
+}
+
+fn nodes_cf(db: &DB, depth: usize) -> Result<&rocksdb::ColumnFamily, String> {
+    let name = nodes_cf_name(depth);
+    cf(db, &name)
+}
+
 #[derive(Clone)]
 struct ShardStore {
     db: Arc<DB>,
@@ -104,8 +112,19 @@ impl ShardStore {
         let mut options = Options::default();
         options.create_if_missing(true);
         options.create_missing_column_families(true);
-        let descriptors = [CF_NODES, CF_INDEX, CF_TARGETS, CF_META]
-            .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
+        let mut names = BTreeSet::from([
+            CF_INDEX.to_string(),
+            CF_TARGETS.to_string(),
+            CF_META.to_string(),
+        ]);
+        names.extend((1..=depth).map(nodes_cf_name));
+        if path.exists() {
+            names.extend(DB::list_cf(&options, path).map_err(err)?);
+        }
+        let descriptors = names
+            .into_iter()
+            .map(|name| ColumnFamilyDescriptor::new(name, Options::default()))
+            .collect::<Vec<_>>();
         let db = DB::open_cf_descriptors(&options, path, descriptors).map_err(err)?;
 
         check_config_hash(&db, depth, config_hash)?;
@@ -113,7 +132,7 @@ impl ShardStore {
             clear_targets(&db, depth)?;
         }
         store_config_hash(&db, depth, config_hash)?;
-        let next_seq = load_next_seq(&db)?;
+        let next_seq = load_next_seq(&db, depth)?;
 
         Ok(Self {
             db: Arc::new(db),
@@ -148,7 +167,6 @@ impl ShardStore {
             .lock()
             .map_err(|_| "RocksDB 出力のロック取得に失敗しました".to_string())?;
 
-        let nodes_cf = cf(&self.db, CF_NODES)?;
         let index_cf = cf(&self.db, CF_INDEX)?;
 
         // バッチ内の書き込みは未コミットなので、オーバーレイで管理する
@@ -203,6 +221,7 @@ impl ShardStore {
 
         let mut batch = WriteBatch::default();
         for (node_id, record) in &touched {
+            let nodes_cf = nodes_cf(&self.db, node_depth(*node_id))?;
             batch.put_cf(
                 nodes_cf,
                 node_id.to_be_bytes(),
@@ -238,7 +257,10 @@ impl ShardStore {
             .lock()
             .map_err(|_| "バッファのロック取得に失敗しました".to_string())?
             .clear();
-        for name in [CF_NODES, CF_INDEX, CF_TARGETS] {
+        for depth in 1..=self.depth {
+            clear_column_family(&self.db, nodes_cf(&self.db, depth)?)?;
+        }
+        for name in [CF_INDEX, CF_TARGETS] {
             clear_column_family(&self.db, cf(&self.db, name)?)?;
         }
         let mut next_seq = self
@@ -247,6 +269,44 @@ impl ShardStore {
             .map_err(|_| "RocksDB 出力のロック取得に失敗しました".to_string())?;
         *next_seq = vec![1; MAX_DEPTH + 1];
         Ok(())
+    }
+
+    /// 指定深さで子ノードを持たないノードと、その補助インデックスを削除する。
+    pub fn cut_leaf_nodes(&self, depth: usize) -> Result<usize, String> {
+        self.flush()?;
+        if depth == 0 || depth > self.depth {
+            return Err(format!(
+                "cut depth {depth} は 1..={} の範囲で指定してください",
+                self.depth
+            ));
+        }
+
+        let nodes = self.load_nodes(depth)?;
+        let child_parents: HashSet<u64> = if depth < self.depth {
+            self.load_nodes(depth + 1)?
+                .into_iter()
+                .filter_map(|(_, record)| record.parent_node_id)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let leaf_nodes: Vec<(u64, NodeRecord)> = nodes
+            .into_iter()
+            .filter(|(node_id, _)| !child_parents.contains(node_id))
+            .collect();
+        if leaf_nodes.is_empty() {
+            return Ok(0);
+        }
+
+        let nodes_cf = nodes_cf(&self.db, depth)?;
+        let index_cf = cf(&self.db, CF_INDEX)?;
+        let mut batch = WriteBatch::default();
+        for (node_id, record) in &leaf_nodes {
+            batch.delete_cf(nodes_cf, node_id.to_be_bytes());
+            batch.delete_cf(index_cf, index_key(record.parent_node_id, record.shift));
+        }
+        self.db.write(batch).map_err(err)?;
+        Ok(leaf_nodes.len())
     }
 
     pub fn load_result_paths(&self, max_count: usize) -> Result<Vec<Vec<usize>>, String> {
@@ -286,8 +346,6 @@ impl ShardStore {
         let mut parent_ids: Vec<Option<u64>> =
             leaves.iter().map(|leaf| leaf.parent_node_id).collect();
         let mut cache: HashMap<u64, NodeRecord> = HashMap::new();
-        let nodes_cf = cf(&self.db, CF_NODES)?;
-
         for _ in 1..depth {
             let mut missing_ids = Vec::new();
             let mut missing_set = HashSet::new();
@@ -296,13 +354,13 @@ impl ShardStore {
                     missing_ids.push(node_id);
                 }
             }
-            let values = self.db.multi_get_cf(
-                missing_ids
-                    .iter()
-                    .map(|node_id| (nodes_cf, node_id.to_be_bytes())),
-            );
-            for (node_id, value) in missing_ids.into_iter().zip(values) {
-                let value = value
+            for node_id in missing_ids {
+                let value = self
+                    .db
+                    .get_cf(
+                        nodes_cf(&self.db, node_depth(node_id))?,
+                        node_id.to_be_bytes(),
+                    )
                     .map_err(err)?
                     .ok_or_else(|| format!("node_id {node_id} がありません"))?;
                 cache.insert(node_id, serde_json::from_slice(&value).map_err(err)?);
@@ -347,7 +405,7 @@ impl ShardStore {
         if depth == 0 || depth > MAX_DEPTH {
             return Ok(Vec::new());
         }
-        let nodes_cf = cf(&self.db, CF_NODES)?;
+        let nodes_cf = nodes_cf(&self.db, depth)?;
         let start = make_node_id(depth, 0).to_be_bytes();
         let mut nodes = Vec::new();
         for item in self
@@ -481,6 +539,15 @@ impl ShiftPathStore {
         Ok(())
     }
 
+    pub fn cut_leaf_nodes(&self, depth: usize) -> Result<usize, String> {
+        self.flush()?;
+        let mut removed = 0;
+        for shard in self.all_shards()? {
+            removed += shard.cut_leaf_nodes(depth)?;
+        }
+        Ok(removed)
+    }
+
     pub fn load_result_paths(&self, max_count: usize) -> Result<Vec<Vec<usize>>, String> {
         self.load_paths(|shard| shard.load_result_paths(max_count))
     }
@@ -603,7 +670,7 @@ impl ShiftPathStore {
     #[cfg(test)]
     fn node_is_buffered(&self, path: &[usize]) -> Result<bool, String> {
         let shard = self.shard(shard_index(path))?;
-        let nodes_cf = cf(&shard.db, CF_NODES)?;
+        let nodes_cf = nodes_cf(&shard.db, path.len())?;
         Ok(shard
             .db
             .get_cf(nodes_cf, make_node_id(path.len(), 1).to_be_bytes())
@@ -710,7 +777,7 @@ fn check_shard_config(path: &Path, depth: usize, config_hash: u64) -> Result<(),
 }
 
 fn read_node(db: &DB, node_id: u64) -> Result<Option<NodeRecord>, String> {
-    let nodes_cf = cf(db, CF_NODES)?;
+    let nodes_cf = nodes_cf(db, node_depth(node_id))?;
     match db.get_cf(nodes_cf, node_id.to_be_bytes()).map_err(err)? {
         Some(value) => Ok(Some(serde_json::from_slice(&value).map_err(err)?)),
         None => Ok(None),
@@ -718,10 +785,10 @@ fn read_node(db: &DB, node_id: u64) -> Result<Option<NodeRecord>, String> {
 }
 
 /// 各深さの最後の node_id を逆方向シークで調べ、次の連番を求める
-fn load_next_seq(db: &DB) -> Result<Vec<u64>, String> {
-    let nodes_cf = cf(db, CF_NODES)?;
+fn load_next_seq(db: &DB, max_depth: usize) -> Result<Vec<u64>, String> {
     let mut next_seq = vec![1u64; MAX_DEPTH + 1];
-    for (depth, slot) in next_seq.iter_mut().enumerate().skip(1) {
+    for (depth, slot) in next_seq.iter_mut().enumerate().skip(1).take(max_depth) {
+        let nodes_cf = nodes_cf(db, depth)?;
         let upper = make_node_id(depth, SEQ_MASK).to_be_bytes();
         let mut iter = db.iterator_cf(nodes_cf, IteratorMode::From(&upper, Direction::Reverse));
         if let Some(item) = iter.next() {
@@ -933,6 +1000,26 @@ mod tests {
         assert!(store.load_target_paths().unwrap().is_empty());
         store.append(7, &[3, 4]).unwrap();
         assert_eq!(store.load_nodes(1).unwrap()[0].0, super::make_node_id(1, 1));
+
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn cuts_nodes_without_children_and_removes_their_index_entries() {
+        let path = database_path();
+        let store = ShiftPathStore::create(&path, 2, true, 12345).unwrap();
+        store.append(5, &[1, 2]).unwrap();
+        store.append(4, &[3]).unwrap();
+
+        assert_eq!(store.cut_leaf_nodes(1).unwrap(), 1);
+        assert_eq!(store.load_depth_paths(1).unwrap(), vec![vec![1]]);
+
+        store.append(6, &[3, 4]).unwrap();
+        assert_eq!(
+            store.load_depth_paths(2).unwrap(),
+            vec![vec![1, 2], vec![3, 4]]
+        );
 
         drop(store);
         std::fs::remove_dir_all(path).unwrap();

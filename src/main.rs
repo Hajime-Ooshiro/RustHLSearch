@@ -46,6 +46,14 @@ pub struct Cli {
     pub depth: usize,
 
     #[arg(
+        short = 'c',
+        long,
+        value_name = "DEPTH",
+        help = "指定深さで子ノードのないノードをDBから削除"
+    )]
+    pub cut: Option<usize>,
+
+    #[arg(
         short,
         long,
         value_enum,
@@ -82,6 +90,14 @@ impl Cli {
     fn validate(&self, available_primes: usize) -> Result<(), String> {
         if self.depth == 0 {
             return Err("depth must be at least 1".to_string());
+        }
+        if let Some(cut_depth) = self.cut {
+            if cut_depth == 0 || cut_depth > self.depth {
+                return Err(format!(
+                    "cut ({cut_depth}) must be between 1 and depth ({})",
+                    self.depth
+                ));
+            }
         }
         if self.checkpoint_interval == 0 {
             return Err("checkpoint-interval must be at least 1".to_string());
@@ -164,6 +180,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .exists()
         .then_some(checkpoint_path.as_path());
     state.set_shift_path_store(&shift_path, cli.depth, resume_path.is_none())?;
+    if let Some(cut_depth) = cli.cut {
+        if resume_path.is_some() {
+            return Err("--cut はチェックポイント再開中には指定できません".into());
+        }
+        let removed = state.cut_leaf_nodes(cut_depth)?;
+        info!(
+            "DBの depth={} で子ノードのないノードを{}件削除しました",
+            cut_depth, removed
+        );
+    }
     state.set_stream_results(true);
     let stored_depth_paths = state.load_stored_depth_paths(cli.depth)?;
     if !stored_depth_paths.is_empty() {
@@ -270,6 +296,7 @@ mod tests {
     fn test_cli() -> Cli {
         Cli {
             depth: 1,
+            cut: None,
             mode: SearchMode::Sequential,
             output_dir: PathBuf::from("."),
             cols: DEFAULT_COLS,
@@ -292,6 +319,9 @@ mod tests {
         cli = test_cli();
         cli.checkpoint_interval = 0;
         assert!(cli.validate(3).is_err());
+        cli = test_cli();
+        cli.cut = Some(2);
+        assert!(cli.validate(1).is_err());
     }
 
     #[test]
@@ -309,6 +339,12 @@ mod tests {
         assert_eq!(cli.cols, 100);
         assert_eq!(cli.target, 10);
         assert_eq!(cli.target_depth, 3);
+    }
+
+    #[test]
+    fn cli_accepts_cut_depth() {
+        let cli = Cli::try_parse_from(["hlsearch", "--depth", "8", "--cut", "3"]).unwrap();
+        assert_eq!(cli.cut, Some(3));
     }
 
     #[test]

@@ -131,6 +131,7 @@ cargo run --release -- --cols 1000 --target 200 --target-depth 8
 - `depth` は 1 以上
 - `checkpoint-interval` は 1 以上
 - `depth` は使用する素数数以下
+- `cut` は 1 以上 `depth` 以下
 
 ## 探索アルゴリズムの概要
 
@@ -157,6 +158,7 @@ cargo run --release -- --cols 1000 --target 200 --target-depth 8
 | フラグ | 短縮 | 既定値 | 説明 |
 | --- | --- | --- | --- |
 | `--depth` | `-d` | `8` | 探索する階層数（使用する素数の個数） |
+| `--cut` | `-c` | なし | 指定深さで子ノードのないノードを DB から削除 |
 | `--mode` | `-m` | `parallel` | 探索モード（`parallel` または `sequential`） |
 | `--output-dir` | `-o` | `.` | 出力ディレクトリ |
 | `--cols` | | `3159` | 対象列数 |
@@ -164,9 +166,11 @@ cargo run --release -- --cols 1000 --target 200 --target-depth 8
 | `--target-depth` | | `249` | ターゲット一致を記録する深さ |
 | `--checkpoint-interval` | | `30030` | チェックポイント保存周期 (ノード数) |
 
+`--cut N` は探索開始前に、各 shard の `nodes_depth_N` から子ノードを持たないノードと対応する `node_index` を削除します。チェックポイント再開中は使用できません。
+
 ## 出力ファイル形式
 
-出力ファイルは、シフトパスを `HLSearch.rocksdb/part-000.rocksdb` から `part-209.rocksdb`、探索結果を `result_depth8_YYYYMMDD_HHMMSS.json` の形式で出力します。ターゲット値による枝刈りを通過したシフトパスは、パス全体の安定ハッシュで 210 個のパーティションの一つへ選ばれ、RocksDB の親ノード形式でバッファへ追加されます。定期チェックポイントの直前にまとめてDBへ flush されます。深さ `d` の探索で得られたシフトパスは、選択されたパーティション内で長さ `k`（1 から `d`）の接頭辞ごとに `nodes` カラムファミリーへ保存されます。各ノードは `node_id`、`parent_depth`（親が属する深さ。深さ 1 は 0）、`parent_node_id`（親ノード。深さ 1 は NULL）、`shift`、そのパスの `score` を持ちます。読み込み時には全パーティションの行について `parent_node_id` をたどり、シフト列を復元します。`target-depth` で `target` に一致したパスは、発見ごとに対応する `target_paths` カラムファミリーへ追加されます。
+出力ファイルは、シフトパスを `HLSearch.rocksdb/part-000.rocksdb` から `part-209.rocksdb`、探索結果を `result_depth8_YYYYMMDD_HHMMSS.json` の形式で出力します。ターゲット値による枝刈りを通過したシフトパスは、パス全体の安定ハッシュで 210 個のパーティションの一つへ選ばれ、RocksDB の親ノード形式でバッファへ追加されます。定期チェックポイントの直前にまとめてDBへ flush されます。深さ `d` の探索で得られたシフトパスは、選択されたパーティション内で長さ `k`（1 から `d`）の接頭辞ごとに `nodes_depth_k` カラムファミリーへ保存されます。各ノードは `node_id`、`parent_depth`（親が属する深さ。深さ 1 は 0）、`parent_node_id`（親ノード。深さ 1 は NULL）、`shift`、そのパスの `score` を持ちます。読み込み時には深さ別のカラムファミリーから `parent_node_id` をたどり、シフト列を復元します。`target-depth` で `target` に一致したパスは、発見ごとに対応する `target_paths` カラムファミリーへ追加されます。
 
 ファイルには実行時設定（`config`）と探索結果（`result`）を含むJSONオブジェクトが出力されます。
 

@@ -365,6 +365,15 @@ impl State {
         Ok(())
     }
 
+    pub fn cut_leaf_nodes(&self, depth: usize) -> Result<usize, Box<dyn std::error::Error>> {
+        let Some(store) = &self.shift_path_store else {
+            return Err(std::io::Error::other("RocksDB 出力が初期化されていません").into());
+        };
+        store
+            .cut_leaf_nodes(depth)
+            .map_err(|error| std::io::Error::other(error).into())
+    }
+
     fn load_checkpoint_paths(
         &self,
         expected_max_score: usize,
